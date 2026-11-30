@@ -64,6 +64,7 @@ if [[ ! $TARGET_USER =~ ^[a-z_][a-z0-9_-]*[$]?$ ]] || ! id -u "$TARGET_USER" >/d
   exit 1
 fi
 
+TARGET_UID=$(id -u "$TARGET_USER")
 TARGET_GROUP=$(id -gn "$TARGET_USER")
 TARGET_HOME=$(getent passwd "$TARGET_USER" | cut -d: -f6)
 if [[ -z $TARGET_HOME || ! -d $TARGET_HOME ]]; then
@@ -90,7 +91,22 @@ as_root() {
 }
 
 SHIM_DST="$TARGET_HOME/.local/bin/fprintd-list"
+LISTENER_DST="$TARGET_HOME/.local/bin/immurok-omarchy-lock-listener"
+SERVICE_DST="$TARGET_HOME/.config/systemd/user/immurok-omarchy-lock.service"
 HOOK_DST="$TARGET_HOME/.config/omarchy/hooks/post-update.d/immurok-lock-restore"
+
+user_systemctl() {
+  if (( EUID == 0 )); then
+    local runtime_dir="/run/user/$TARGET_UID"
+    [[ -S "$runtime_dir/bus" ]] || return 1
+    runuser -u "$TARGET_USER" -- env \
+      "XDG_RUNTIME_DIR=$runtime_dir" \
+      "DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime_dir/bus" \
+      systemctl --user "$@"
+  else
+    systemctl --user "$@"
+  fi
+}
 
 if [[ -e $SHIM_DST ]] && ! grep -q "immurok" "$SHIM_DST" 2>/dev/null; then
   if (( FORCE == 0 )); then
@@ -124,13 +140,26 @@ as_root install -Dm440 -o root -g root "$TMP_SUDOERS" /etc/sudoers.d/immurok-loc
 # Clean up legacy files from earlier versions of this setup if present.
 as_root rm -f /usr/local/bin/immurok-lock-auth /etc/pam.d/immurok-lock
 
-echo "Installing user fprintd-list shim and Omarchy post-update hook..."
+echo "Installing user fprintd-list shim, logind lock listener, and Omarchy post-update hook..."
 if (( EUID == 0 )); then
   install -Dm755 -o "$TARGET_USER" -g "$TARGET_GROUP" "$SCRIPT_DIR/bin/fprintd-list" "$SHIM_DST"
+  install -Dm755 -o "$TARGET_USER" -g "$TARGET_GROUP" "$SCRIPT_DIR/bin/immurok-omarchy-lock-listener" "$LISTENER_DST"
+  install -Dm644 -o "$TARGET_USER" -g "$TARGET_GROUP" "$SCRIPT_DIR/systemd/immurok-omarchy-lock.service" "$SERVICE_DST"
   install -Dm755 -o "$TARGET_USER" -g "$TARGET_GROUP" "$SCRIPT_DIR/hooks/immurok-lock-restore" "$HOOK_DST"
 else
   install -Dm755 "$SCRIPT_DIR/bin/fprintd-list" "$SHIM_DST"
+  install -Dm755 "$SCRIPT_DIR/bin/immurok-omarchy-lock-listener" "$LISTENER_DST"
+  install -Dm644 "$SCRIPT_DIR/systemd/immurok-omarchy-lock.service" "$SERVICE_DST"
   install -Dm755 "$SCRIPT_DIR/hooks/immurok-lock-restore" "$HOOK_DST"
+fi
+
+if user_systemctl daemon-reload >/dev/null 2>&1 && \
+   user_systemctl enable --now immurok-omarchy-lock.service >/dev/null 2>&1 && \
+   user_systemctl restart immurok-omarchy-lock.service >/dev/null 2>&1; then
+  echo "Enabled and started immurok-omarchy-lock.service (long-press to lock)."
+else
+  echo "Note: could not enable immurok-omarchy-lock.service automatically; run:"
+  echo "  systemctl --user daemon-reload && systemctl --user enable --now immurok-omarchy-lock.service"
 fi
 
 echo

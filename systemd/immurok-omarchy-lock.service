@@ -1,0 +1,16 @@
+[Unit]
+Description=Bridge logind Session.Lock signals to Omarchy lock screen (for immurok long-press)
+After=dbus.socket wayland-session-waitenv.service
+Requires=dbus.socket
+PartOf=graphical-session.target
+ConditionEnvironment=OMARCHY_PATH
+ConditionEnvironment=WAYLAND_DISPLAY
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/immurok-omarchy-lock-listener
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

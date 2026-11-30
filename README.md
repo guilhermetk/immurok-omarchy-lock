@@ -1,12 +1,12 @@
 # immurok-omarchy-lock
 
-Fingerprint unlock with an [immurok](https://immurok.com) BLE key on the [Omarchy](https://omarchy.org) lock screen (`omarchy-shell` / Quickshell).
+Fingerprint **unlock** and **long-press to lock** with an [immurok](https://immurok.com) BLE key on the [Omarchy](https://omarchy.org) lock screen (`omarchy-shell` / Quickshell).
 
 Password unlock (`/etc/pam.d/omarchy-lock-password`) is left untouched and continues working as fallback.
 
 ## Why this is needed
 
-1. **immurok's built-in screen unlock targets GNOME/KDE (`logind` `LockedHint`).** Omarchy's Quickshell lock uses Wayland `ext-session-lock` directly, never sets `LockedHint`, and doesn't listen for `loginctl unlock-session`.
+1. **immurok's built-in lock & unlock target GNOME/KDE (`logind`).** Its daemon unlocks via `loginctl unlock-session` (watching `LockedHint`) and locks via `loginctl lock-session` (on long-press). Omarchy's Quickshell lock uses Wayland `ext-session-lock` directly, never sets `LockedHint`, and doesn't listen for logind's `Lock` or `Unlock` session signals.
 2. **Omarchy expects `fprintd`.** Its lock plugin (`/usr/share/omarchy/shell/plugins/lock/Service.qml`) only runs `/etc/pam.d/omarchy-lock-fingerprint` when `fprintd-list $USER` prints enrolled fingers (` - #<n>: ...`).
 3. **`immurok-daemon` rejects unprivileged `AUTH` requests.** Omarchy's lock runs PAM as the logged-in user (e.g. uid 1000), while `immurok-daemon` only accepts PAM `AUTH` from `root` or `polkitd`.
 4. **Omarchy expects a PAM message within 20 s.** `pam_immurok.so` writes directly to `/dev/tty` instead of calling `PAM_CONV`, so without an explicit stdout info line, Omarchy's `REACH_TIMEOUT_MS` treats the reader as unreachable.
@@ -15,7 +15,11 @@ Password unlock (`/etc/pam.d/omarchy-lock-password`) is left untouched and conti
 
 - Omarchy with the Quickshell lock screen (`omarchy-shell`)
 - `immurok` installed, paired, and at least one authentication fingerprint enrolled (`immurok-cli fp list`)
-- immurok's **Screen unlock** setting enabled (`immurok-cli set screen on`)
+- immurok's **Screen unlock** (and optionally **Long-press lock**) enabled:
+  ```bash
+  immurok-cli set screen on
+  immurok-cli set lock on
+  ```
 - `python3` (installed by default on Omarchy)
 
 ## Install
@@ -40,6 +44,8 @@ This removes all installed files (and leaves real `fprintd` untouched if present
 
 ## How it works
 
+### Touch to unlock
+
 ```text
 omarchy-shell lock (runs as your user)
   ├─ checks `fprintd-list $USER` → ~/.local/bin/fprintd-list shim (reads `immurok-cli fp list`)
@@ -54,6 +60,18 @@ omarchy-shell lock (runs as your user)
                         └─ /etc/pam.d/immurok-login → auth required pam_immurok.so timeout=30
                              └─ immurok-daemon accepts caller (root) and checks its "Screen unlock" setting
 ```
+
+### Long-press to lock
+
+```text
+immurok key (long-press)
+  └─ immurok-daemon → `loginctl lock-session <id>`
+       └─ systemd-logind emits `org.freedesktop.login1.Session.Lock` on `/org/freedesktop/login1/session/<id>`
+            └─ immurok-omarchy-lock.service (~/.local/bin/immurok-omarchy-lock-listener)
+                 └─ if not already locked: `omarchy-system-lock`
+```
+
+As a side benefit, standard `loginctl lock-session` also works on Omarchy once this user service is enabled.
 
 ### Notable design details
 
@@ -80,6 +98,8 @@ The sudoers rule allows **only** your user to run `/usr/local/lib/immurok-lock/v
 | `/usr/local/lib/immurok-lock/verify` | `root:root 0755` | Isolated root PAM helper (`python3 -I`) |
 | `/etc/sudoers.d/immurok-lock` | `root:root 0440` | `NOPASSWD` rule for `verify ""` only |
 | `~/.local/bin/fprintd-list` | user `0755` | Translates `immurok-cli fp list` for Omarchy |
+| `~/.local/bin/immurok-omarchy-lock-listener` | user `0755` | Listens for logind `Session.Lock` and calls `omarchy-system-lock` |
+| `~/.config/systemd/user/immurok-omarchy-lock.service` | user `0644` | Runs the logind lock listener for the graphical session |
 | `~/.config/omarchy/hooks/post-update.d/immurok-lock-restore` | user `0755` | Restores PAM file after `omarchy update` |
 
 ## Troubleshooting
@@ -88,10 +108,13 @@ The sudoers rule allows **only** your user to run `/usr/local/lib/immurok-lock/v
 # Check Omarchy lock state (fingerprint / fingerprintUnavailable flags)
 omarchy-shell lock status
 
+# Check long-press lock listener service
+systemctl --user status immurok-omarchy-lock.service
+
 # Check shim output (should print " - #0: ..." lines)
 ~/.local/bin/fprintd-list "$USER"
 
-# Verify immurok "Screen unlock" setting is ON and check daemon logs
+# Verify immurok "Screen unlock" and "Long-press lock" settings and check daemon logs
 immurok-cli settings
 immurok-cli logs
 

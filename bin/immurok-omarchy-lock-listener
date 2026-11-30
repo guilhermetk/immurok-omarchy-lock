@@ -1,0 +1,52 @@
+#!/bin/bash
+# Listens for systemd-logind's Session.Lock D-Bus signal for the current
+# graphical session and invokes `omarchy-system-lock`.
+#
+# This makes `loginctl lock-session` (including immurok's long-press-to-lock
+# feature) lock Omarchy's Quickshell lock screen.
+set -euo pipefail
+
+resolve_session_path() {
+  local sid path
+  sid=${XDG_SESSION_ID:-}
+  if [[ -z $sid ]]; then
+    sid=$(loginctl show-user "$USER" -p Display --value 2>/dev/null || true)
+  fi
+  [[ -n $sid ]] || return 1
+
+  path=$(busctl call org.freedesktop.login1 /org/freedesktop/login1 \
+    org.freedesktop.login1.Manager GetSession s "$sid" 2>/dev/null \
+    | sed -n 's/^o "\(.*\)"$/\1/p')
+  [[ -n $path ]] || return 1
+  printf '%s\n' "$path"
+}
+
+SESSION_PATH=$(resolve_session_path) || {
+  echo "immurok-omarchy-lock-listener: could not determine logind session path" >&2
+  exit 1
+}
+
+MATCH="type='signal',sender='org.freedesktop.login1',path='${SESSION_PATH}',interface='org.freedesktop.login1.Session',member='Lock'"
+
+coproc LOCK_EVENTS {
+  exec dbus-monitor --system "$MATCH"
+}
+MONITOR_FD=${LOCK_EVENTS[0]}
+MONITOR_PID=$LOCK_EVENTS_PID
+
+cleanup() {
+  kill "$MONITOR_PID" 2>/dev/null || true
+  wait "$MONITOR_PID" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+while IFS= read -r line <&"$MONITOR_FD"; do
+  if [[ $line == *"interface=org.freedesktop.login1.Session; member=Lock"* ]]; then
+    if [[ $(omarchy-shell lock isLocked 2>/dev/null || true) != "true" ]]; then
+      (
+        exec {MONITOR_FD}<&-
+        omarchy-system-lock
+      ) || true
+    fi
+  fi
+done
