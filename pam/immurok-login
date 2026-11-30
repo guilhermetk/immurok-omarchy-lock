@@ -1,0 +1,5 @@
+#%PAM-1.0
+# Used by /usr/local/lib/immurok-lock/verify (runs as root via sudo).
+# Named with "login" so immurok-daemon gates it under its "Screen unlock"
+# setting rather than "sudo".
+auth       required    pam_immurok.so timeout=30

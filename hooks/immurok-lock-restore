@@ -1,0 +1,18 @@
+#!/bin/bash
+# Omarchy post-update hook: omarchy-apply-lock deletes
+# /etc/pam.d/omarchy-lock-fingerprint when /usr/bin/fprintd-list is absent.
+# Restore it automatically while our immurok helper is installed.
+set -euo pipefail
+
+[[ -x /usr/local/lib/immurok-lock/verify ]] || exit 0
+[[ -f /etc/pam.d/omarchy-lock-fingerprint ]] && exit 0
+[[ -x /usr/bin/fprintd-list ]] && exit 0
+
+sudo install -Dm644 -o root -g root /dev/stdin /etc/pam.d/omarchy-lock-fingerprint <<'EOF'
+#%PAM-1.0
+# immurok BLE fingerprint unlock for the Omarchy lock screen.
+# immurok-daemon only accepts AUTH from root/polkitd, so pam_exec hands off
+# to a locked-down root helper via sudo (/etc/sudoers.d/immurok-lock).
+auth       required    pam_exec.so quiet quiet_log stdout /usr/bin/sudo -n /usr/local/lib/immurok-lock/verify
+account    include     system-local-login
+EOF

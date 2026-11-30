@@ -1,0 +1,41 @@
+#!/bin/bash
+# Shim for Omarchy's lock screen (omarchy-shell).
+#
+# Omarchy only activates /etc/pam.d/omarchy-lock-fingerprint when
+# `fprintd-list $USER` prints enrolled fingers (" - #<n>: ..."). Since
+# fingerprints live on the immurok BLE key rather than fprintd, this shim
+# translates `immurok-cli fp list` into fprintd's format.
+#
+# Defers to the real fprintd-list if fprintd is installed.
+if [[ -x /usr/bin/fprintd-list ]]; then
+  exec /usr/bin/fprintd-list "$@"
+fi
+
+user=${1:-$USER}
+
+if ! output=$(LC_ALL=C immurok-cli fp list 2>&1); then
+  # Keep daemon/connection failures distinguishable from empty enrollment so
+  # Omarchy's FingerprintModel treats them as "unknown" and retries instead of
+  # disabling fingerprint unlock for the session.
+  printf '%s\n' "${output:-immurok-cli failed}" >&2
+  exit 1
+fi
+
+slots=$(sed -n 's/^Authentication slots: \[\(.*\)\]/\1/p' <<<"$output" | tr -d '[:space:]')
+if [[ -n $slots ]]; then
+  echo "Fingerprints for user $user on immurok:"
+  IFS=, read -ra slot_list <<<"$slots"
+  for slot in "${slot_list[@]}"; do
+    [[ $slot =~ ^[0-9]+$ ]] && echo " - #$slot: immurok-slot-$slot"
+  done
+  exit 0
+fi
+
+if grep -qE '^No authentication fingerprints enrolled\.|^Authentication slots: \[[[:space:]]*\]' <<<"$output"; then
+  echo "User $user has no fingers enrolled for immurok."
+  exit 0
+fi
+
+# Unexpected output: treat as unknown rather than empty enrollment.
+printf '%s\n' "$output" >&2
+exit 1

@@ -1,0 +1,145 @@
+#!/usr/bin/python3 -I
+"""Root PAM helper for immurok unlock on the Omarchy lock screen.
+
+Runs PAM authentication against the "immurok-login" service (pam_immurok.so)
+for $SUDO_USER because immurok-daemon only accepts AUTH requests from root or
+polkitd. Invoked via sudoers with NOPASSWD and no arguments.
+"""
+
+import ctypes
+import os
+import pwd
+import select
+import stat
+import sys
+import threading
+
+PAM_SERVICE = b"immurok-login"
+PAM_SOCK = "/run/immurok/pam.sock"
+
+PAM_SUCCESS = 0
+PAM_BUF_ERR = 5
+PAM_CONV_ERR = 19
+PAM_PROMPT_ECHO_OFF = 1
+PAM_PROMPT_ECHO_ON = 2
+
+
+class PamMessage(ctypes.Structure):
+    _fields_ = [("msg_style", ctypes.c_int), ("msg", ctypes.c_char_p)]
+
+
+class PamResponse(ctypes.Structure):
+    _fields_ = [("resp", ctypes.c_char_p), ("resp_retcode", ctypes.c_int)]
+
+
+CONV_FUNC = ctypes.CFUNCTYPE(
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.POINTER(ctypes.POINTER(PamMessage)),
+    ctypes.POINTER(ctypes.POINTER(PamResponse)),
+    ctypes.c_void_p,
+)
+
+
+class PamConv(ctypes.Structure):
+    _fields_ = [("conv", CONV_FUNC), ("appdata_ptr", ctypes.c_void_p)]
+
+
+def watch_stdout_pipe() -> None:
+    """Exit immediately if pam_exec's stdout pipe closes.
+
+    When Omarchy aborts a fingerprint attempt (e.g. password unlock or resume),
+    Quickshell terminates its PAM worker. Because pam_exec calls setsid() and
+    this helper runs as root, it would otherwise stay blocked in pam_immurok
+    until the timeout expires. Watching fd 1 for POLLERR lets us exit at once,
+    closing the daemon socket so immurok-daemon cancels the pending BLE touch.
+    """
+    try:
+        if not stat.S_ISFIFO(os.fstat(1).st_mode):
+            return
+    except OSError:
+        return
+
+    poller = select.poll()
+    poller.register(1, 0)
+    while True:
+        events = poller.poll()
+        if any(
+            ev & (select.POLLERR | select.POLLHUP | select.POLLNVAL)
+            for _, ev in events
+        ):
+            os._exit(1)
+
+
+def main() -> int:
+    user = os.environ.get("SUDO_USER", "")
+    if os.geteuid() != 0 or not user or user == "root":
+        return 1
+
+    try:
+        pwd.getpwnam(user)
+    except KeyError:
+        return 1
+
+    try:
+        if not stat.S_ISSOCK(os.stat(PAM_SOCK).st_mode):
+            return 1
+    except OSError:
+        return 1
+
+    threading.Thread(target=watch_stdout_pipe, daemon=True).start()
+
+    libc = ctypes.CDLL("libc.so.6")
+    libc.calloc.argtypes = [ctypes.c_size_t, ctypes.c_size_t]
+    libc.calloc.restype = ctypes.c_void_p
+    libc.free.argtypes = [ctypes.c_void_p]
+    libc.free.restype = None
+
+    libpam = ctypes.CDLL("libpam.so.0")
+    libpam.pam_start.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.POINTER(PamConv),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    libpam.pam_start.restype = ctypes.c_int
+    libpam.pam_authenticate.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libpam.pam_authenticate.restype = ctypes.c_int
+    libpam.pam_end.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libpam.pam_end.restype = ctypes.c_int
+
+    @CONV_FUNC
+    def conv(n, msgs, resp, _appdata):
+        arr = libc.calloc(n, ctypes.sizeof(PamResponse))
+        if not arr:
+            return PAM_BUF_ERR
+        for i in range(n):
+            msg = msgs[i].contents
+            # Refuse any prompt for a secret; this helper is touch-only.
+            if msg.msg_style in (PAM_PROMPT_ECHO_OFF, PAM_PROMPT_ECHO_ON):
+                libc.free(arr)
+                return PAM_CONV_ERR
+            if msg.msg:
+                print(msg.msg.decode(errors="replace"), flush=True)
+        resp[0] = ctypes.cast(arr, ctypes.POINTER(PamResponse))
+        return PAM_SUCCESS
+
+    handle = ctypes.c_void_p()
+    pam_conv = PamConv(conv, None)
+    if libpam.pam_start(
+        PAM_SERVICE, user.encode(), ctypes.byref(pam_conv), ctypes.byref(handle)
+    ) != PAM_SUCCESS:
+        return 1
+
+    # Omarchy's lock expects a PAM info message within REACH_TIMEOUT_MS (20 s)
+    # to consider the reader reached. pam_immurok.so writes directly to /dev/tty
+    # instead of PAM_CONV, so emit the notice here once the daemon socket is up.
+    print("Touch the immurok key", flush=True)
+
+    rc = libpam.pam_authenticate(handle, 0)
+    libpam.pam_end(handle, rc)
+    return 0 if rc == PAM_SUCCESS else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
